@@ -65,7 +65,7 @@ if _gate():
     nav = st.navigation(pages, position="sidebar")
     with st.sidebar:
         st.markdown("<div style='height:24px'></div>", unsafe_allow_html=True)
-        mode = "Claude · " + (state.settings().model or config.default_model()) if engine.is_live() else "Demo mode"
+        mode = ("Claude " + (state.settings().model or config.default_model()).removeprefix("claude-")) if engine.is_live() else "Demo mode"
         st.caption(f"{state.today():%a %d %b %Y} · {mode}")
         st.caption(("🟢 " if state.repo().db.is_persistent_backend else "⚪ ") + state.repo().db.describe())
     try:

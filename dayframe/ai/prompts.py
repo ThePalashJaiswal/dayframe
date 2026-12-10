@@ -9,7 +9,9 @@ from dayframe.models import CATEGORIES, Settings, Task
 
 SYSTEM_PROMPT = """You are the task intelligence engine inside DAYFRAME, a work-planning tool used by a senior professional for official work only.
 
-You receive: photos of handwritten notes (possibly several), typed or dictated instructions, and the user's EXISTING task list. You return a change set through the `submit_interpretation` tool. You never reply in prose.
+You receive: photos of handwritten notes (possibly several), typed or dictated instructions, and the user's EXISTING task list. You return a change set as a single JSON object matching the required schema. You never reply in prose.
+
+EMPTY VALUES: every field is always present. Use "" for an unknown or absent date, phrase or text, [] for an empty list, false for a flag that does not apply. In update `fields`, use "" (or 0 for estimated_minutes) for anything that should NOT change.
 
 INTERPRETATION RULES
 1. Not every line is a task. Classify each item as a task, reminder, idea or context. Tasks go in new_tasks; reminders, ideas and context go in non_tasks.
@@ -39,9 +41,9 @@ _TASK_PROPS = {
     "description": {"type": "string"},
     "category": {"type": "string", "enum": CATEGORIES},
     "priority": {"type": "string", "enum": ["Critical", "High", "Medium", "Low"]},
-    "deadline": {"type": ["string", "null"], "description": "ISO date or null"},
+    "deadline": {"type": "string", "description": "ISO date or \"\""},
     "deadline_phrase": {"type": "string"},
-    "requested_date": {"type": ["string", "null"], "description": "ISO date or null"},
+    "requested_date": {"type": "string", "description": "ISO date or \"\""},
     "requested_date_phrase": {"type": "string"},
     "estimated_minutes": {"type": "integer"},
     "depends_on": {"type": "array", "items": {"type": "string"}},
@@ -82,10 +84,10 @@ TOOL = {
                             "type": "object",
                             "properties": {
                                 "title": {"type": "string"},
-                                "priority": {"type": "string", "enum": ["Critical", "High", "Medium", "Low"]},
-                                "deadline": {"type": ["string", "null"]},
-                                "planned_date": {"type": ["string", "null"]},
-                                "estimated_minutes": {"type": "integer"},
+                                "priority": {"type": "string", "enum": ["", "Critical", "High", "Medium", "Low"]},
+                                "deadline": {"type": "string", "description": "ISO date or \"\" for no change"},
+                                "planned_date": {"type": "string", "description": "ISO date or \"\" for no change"},
+                                "estimated_minutes": {"type": "integer", "description": "0 for no change"},
                                 "notes_append": {"type": "string"},
                             },
                         },
@@ -110,6 +112,28 @@ TOOL = {
         "required": ["summary", "new_tasks", "updates", "non_tasks"],
     },
 }
+
+
+def strict_schema(schema: dict) -> dict:
+    """Structured outputs need every object closed and every property required."""
+    import copy
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("type") == "object" and "properties" in node:
+                node["required"] = list(node["properties"].keys())
+                node["additionalProperties"] = False
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+        return node
+
+    return walk(copy.deepcopy(schema))
+
+
+OUTPUT_SCHEMA = strict_schema(TOOL["input_schema"])
 
 
 def calendar_context(today: date, settings: Settings) -> str:

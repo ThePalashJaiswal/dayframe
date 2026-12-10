@@ -169,6 +169,8 @@ def normalise(raw: dict, existing: list[Task], today: date, default_minutes: int
         for k, v in fields_in.items():
             if k not in _ALLOWED_UPDATE_FIELDS:
                 continue
+            if v is None or v == "" or (k == "estimated_minutes" and not v) or v is False:
+                continue  # "" / 0 / null = leave unchanged
             if k in ("deadline", "planned_date"):
                 d = _date_field(v, k.replace("_", " ").capitalize(), today, warnings)
                 if d is not None or v in (None, ""):

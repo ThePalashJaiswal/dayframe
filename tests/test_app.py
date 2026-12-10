@@ -1,5 +1,6 @@
 """End-to-end UI tests with Streamlit's AppTest, plus image and live-API path tests."""
 import io
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -156,35 +157,97 @@ def test_image_upload_validation_and_extraction():
     assert raw["new_tasks"] and raw["new_tasks"][0]["source"] == "Handwritten image"
 
 
-def test_live_claude_path_parses_tool_output(monkeypatch):
-    """Mocks the Anthropic client to verify request construction and response handling."""
-    captured = {}
+def _bad_request(msg):
+    import anthropic
+    err = anthropic.BadRequestError.__new__(anthropic.BadRequestError)  # SDK-agnostic: skip HTTP response object
+    Exception.__init__(err, msg)
+    err.message, err.status_code, err.body = msg, 400, None
+    return err
 
-    class FakeMessages:
-        def create(self, **kw):
-            captured.update(kw)
-            block = SimpleNamespace(type="tool_use", input={"summary": "ok", "new_tasks": [
-                {"temp_id": "N1", "title": "Call HR", "priority": "High", "source": "Handwritten image",
-                 "original_text": "call HR", "estimated_minutes": 20}], "updates": [], "non_tasks": []})
-            return SimpleNamespace(content=[block], stop_reason="tool_use")
 
+GOOD = {"summary": "ok", "new_tasks": [{"temp_id": "N1", "title": "KK tasks - declutter", "priority": "Medium",
+        "source": "Handwritten + typed", "original_text": "KK tasks - declutter", "estimated_minutes": 30,
+        "deadline": "", "requested_date": ""}],
+        "updates": [], "non_tasks": [], "conflicts": [], "clarifications": [], "unreadable": [],
+        "unmatched_instructions": []}
+
+
+class Sonnet55:
+    """Mimics Claude Sonnet 5.5: rejects forced tool_choice, thinks by default, supports JSON outputs."""
+    def __init__(self, json_supported=True):
+        self.calls, self.json_supported = [], json_supported
+
+    def create(self, **kw):
+        self.calls.append(kw)
+        if (kw.get("tool_choice") or {}).get("type") in ("tool", "any"):
+            raise _bad_request('tool_choice: type "tool" and "any" are not supported for this model.')
+        thinking = SimpleNamespace(type="thinking", thinking="...")
+        if "output_config" in (kw.get("extra_body") or {}):
+            if not self.json_supported:
+                raise _bad_request("output_config: Extra inputs are not permitted")
+            return SimpleNamespace(content=[thinking, SimpleNamespace(type="text", text=json.dumps(GOOD))],
+                                   stop_reason="end_turn")
+        return SimpleNamespace(content=[thinking, SimpleNamespace(type="tool_use", input=GOOD)], stop_reason="tool_use")
+
+
+def _live(monkeypatch, fake):
     import anthropic
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: SimpleNamespace(messages=FakeMessages()))
-    p = prepare("notes.png", _png())
-    out = engine.interpret([p], "also call HR", [], Settings(model="claude-test"), MONDAY)
-    assert out["new_tasks"][0]["title"] == "Call HR" and out["engine"] == "claude-test"
-    content = captured["messages"][0]["content"]
-    assert content[1]["type"] == "image" and captured["tool_choice"]["name"] == "submit_interpretation"
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: SimpleNamespace(messages=fake))
+
+
+def test_live_json_output_path_on_sonnet_55(monkeypatch):
+    fake = Sonnet55()
+    _live(monkeypatch, fake)
+    out = engine.interpret([prepare("notes.png", _png())], "KK Tasks - declutter", [], Settings(model="claude-sonnet-5-5"), MONDAY)
+    assert out["new_tasks"][0]["title"] == "KK tasks - declutter"
+    kw = fake.calls[0]
+    assert len(fake.calls) == 1 and "tool_choice" not in kw
+    assert kw["extra_body"]["output_config"]["format"]["type"] == "json_schema"
+    assert kw["messages"][0]["content"][1]["type"] == "image"
+    from dayframe.core.normalise import normalise
+    cs = normalise(out, [], MONDAY)
+    assert cs.new_tasks[0].task.deadline is None and cs.new_tasks[0].task.planned_date is None
+
+
+def test_live_fallback_never_forces_tool_choice(monkeypatch):
+    fake = Sonnet55(json_supported=False)
+    _live(monkeypatch, fake)
+    out = engine.interpret([], "something", [], Settings(), MONDAY)
+    assert out["summary"] == "ok" and len(fake.calls) == 2
+    assert fake.calls[1]["tool_choice"] == {"type": "auto"}
+
+
+def test_schema_is_strict_compatible():
+    from dayframe.ai.prompts import OUTPUT_SCHEMA
+
+    def walk(n):
+        if isinstance(n, dict):
+            if n.get("type") == "object" and "properties" in n:
+                assert n["additionalProperties"] is False and set(n["required"]) == set(n["properties"])
+            assert not isinstance(n.get("type"), list)
+            [walk(v) for v in n.values()]
+        elif isinstance(n, list):
+            [walk(v) for v in n]
+    walk(OUTPUT_SCHEMA)
+
+
+def test_update_blank_fields_mean_unchanged(repo):
+    from dayframe.core.normalise import normalise
+    from dayframe.models import Task
+    tid = repo.add_task(Task("Marketing review", deadline=MONDAY))
+    raw = {"new_tasks": [], "updates": [{"task_id": tid, "action": "reprioritise", "original_text": "x",
+           "fields": {"title": "", "priority": "High", "deadline": "", "planned_date": "", "estimated_minutes": 0,
+                      "notes_append": ""}}]}
+    cs = normalise(raw, repo.active_tasks(), MONDAY)
+    assert cs.updates[0].fields == {"priority": "High"}
 
 
 def test_live_claude_failure_is_not_success(monkeypatch):
     class FakeMessages:
         def create(self, **kw):
-            return SimpleNamespace(content=[SimpleNamespace(type="text", text="sorry")], stop_reason="end_turn")
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text="sorry, I can't")], stop_reason="end_turn")
 
-    import anthropic
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: SimpleNamespace(messages=FakeMessages()))
+    _live(monkeypatch, FakeMessages())
     with pytest.raises(engine.AIError):
         engine.interpret([], "something", [], Settings(), MONDAY)

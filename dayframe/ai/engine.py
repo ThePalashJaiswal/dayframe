@@ -5,7 +5,9 @@ from datetime import date
 
 from dayframe import config
 from dayframe.ai import demo
-from dayframe.ai.prompts import SYSTEM_PROMPT, TOOL, calendar_context, existing_tasks_block
+import json
+
+from dayframe.ai.prompts import OUTPUT_SCHEMA, SYSTEM_PROMPT, TOOL, calendar_context, existing_tasks_block
 from dayframe.core.images import PreparedImage
 from dayframe.models import Settings, Task
 
@@ -51,19 +53,28 @@ def _claude(images, text, existing, settings, today) -> dict:
             f"CALENDAR\n{calendar_context(today, settings)}\n\n"
             f"EXISTING ACTIVE TASKS (JSON)\n{existing_tasks_block(existing)}\n\n"
             f"TYPED / DICTATED INSTRUCTIONS\n{text.strip() or '(none)'}\n\n"
-            "Interpret everything above and call submit_interpretation."
+            "Interpret everything above and return the change set JSON."
         ),
     })
 
+    messages = [{"role": "user", "content": content}]
     try:
-        resp = client.messages.create(
-            model=model,
-            max_tokens=8000,
-            system=SYSTEM_PROMPT,
-            tools=[TOOL],
-            tool_choice={"type": "tool", "name": TOOL["name"]},
-            messages=[{"role": "user", "content": content}],
-        )
+        try:
+            # Primary: structured JSON output — the reply is guaranteed to match OUTPUT_SCHEMA.
+            resp = client.messages.create(
+                model=model, max_tokens=16000, system=SYSTEM_PROMPT, messages=messages,
+                extra_body={"output_config": {"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}}},
+            )
+        except anthropic.BadRequestError as exc:
+            msg = str(getattr(exc, "message", exc)).lower()
+            if not any(k in msg for k in ("output_config", "json_schema", "schema", "format")):
+                raise
+            # Fallback for models without JSON outputs: optional tool call (forced tool_choice is
+            # rejected by newer models), with the prompt telling the model to call it.
+            resp = client.messages.create(
+                model=model, max_tokens=16000, system=SYSTEM_PROMPT + "\nCall submit_interpretation exactly once.",
+                tools=[TOOL], tool_choice={"type": "auto"}, messages=messages,
+            )
     except anthropic.AuthenticationError as exc:
         raise AIError("The Anthropic API key was rejected. Check ANTHROPIC_API_KEY in Streamlit Secrets.") from exc
     except anthropic.NotFoundError as exc:
@@ -77,11 +88,35 @@ def _claude(images, text, existing, settings, today) -> dict:
     except anthropic.APIError as exc:
         raise AIError(f"The AI service returned an error: {getattr(exc, 'message', exc)}") from exc
 
-    block = next((b for b in resp.content if getattr(b, "type", "") == "tool_use"), None)
-    if block is None:
-        raise AIError("The model did not return a structured result. Nothing was changed — try again.")
     if resp.stop_reason == "max_tokens":
         raise AIError("The input was too large for one pass and the result was cut off. Split it into smaller batches.")
-    data = dict(block.input)
+    if resp.stop_reason == "refusal":
+        raise AIError("The model declined to process this input. Nothing was changed.")
+    data = _extract(resp.content)
+    if data is None:
+        raise AIError("The model did not return a structured result. Nothing was changed — try again.")
     data["engine"] = model
     return data
+
+
+def _extract(blocks) -> dict | None:
+    """Pull the change set from a JSON text block or a tool_use block; ignore thinking blocks."""
+    for b in blocks:
+        if getattr(b, "type", "") == "tool_use":
+            return dict(b.input)
+    text = "".join(getattr(b, "text", "") for b in blocks if getattr(b, "type", "") == "text").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("json").strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        i, j = text.find("{"), text.rfind("}")
+        if i < 0 or j <= i:
+            return None
+        try:
+            data = json.loads(text[i:j + 1])
+        except ValueError:
+            return None
+    return data if isinstance(data, dict) and "new_tasks" in data else None
