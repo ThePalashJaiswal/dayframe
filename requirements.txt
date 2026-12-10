@@ -1,0 +1,5 @@
+streamlit>=1.40,<2
+anthropic>=0.40
+pandas>=2.1
+Pillow>=10.0
+psycopg[binary]>=3.2,<4
